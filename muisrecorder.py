@@ -25,7 +25,7 @@ from tkinter import filedialog, messagebox, ttk
 if sys.platform != "win32":
     sys.exit("MuisRecorder werkt alleen op Windows.")
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 # Waar nieuwe versies vandaan komen (GitHub-repository)
 UPDATE_REPO = os.environ.get("MUISRECORDER_REPO", "wander22322/MuisRecorder")
@@ -83,6 +83,24 @@ def check_and_install_update(timeout=4):
         return new
     except Exception:
         return None  # geen internet, GitHub onbereikbaar, enz.: gewoon doorgaan met huidige versie
+
+
+LOG_PATH = os.path.join(APP_DIR, "muisrecorder.log")
+
+
+def log_error(what):
+    """Schrijft fouten naar muisrecorder.log (naast het programma), handig om problemen op te sporen."""
+    import traceback
+    try:
+        with open(LOG_PATH, "a", encoding="utf-8") as fh:
+            fh.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] v{VERSION} {what}\n")
+            if sys.exc_info()[0] is not None:
+                fh.write(traceback.format_exc())
+    except OSError:
+        pass
+
+
+threading.excepthook = lambda a: log_error(f"Fout in achtergrondthread: {a.exc_type.__name__}: {a.exc_value}")
 
 
 def restart_app():
@@ -309,6 +327,8 @@ class Player(threading.Thread):
         self.held = set()
         self.last_pos = None          # waar wij de muis het laatst neerzetten
         self.stopped_by_user = False
+        self.tick = time.perf_counter()   # hartslag: laat het venster zien dat het afspelen nog loopt
+        self.where = "start"
 
     @staticmethod
     def _cursor():
@@ -329,6 +349,7 @@ class Player(threading.Thread):
 
     def _wait_until(self, target):
         while not self.stop_flag.is_set() and not self._user_moved():
+            self.tick = time.perf_counter()
             left = target - time.perf_counter()
             if left <= 0:
                 return True
@@ -343,9 +364,10 @@ class Player(threading.Thread):
                 run += 1
                 self.on_progress(run)
                 start = time.perf_counter()
-                for t, code, x, y, data in self.events:
+                for i, (t, code, x, y, data) in enumerate(self.events):
                     if not self._wait_until(start + t / self.speed):
                         break
+                    self.where = f"gebeurtenis {i + 1}/{len(self.events)} ({code} op {x},{y})"
                     user32.SetCursorPos(x, y)
                     self.last_pos = self._cursor()  # echte positie (kan afwijken bij een ander scherm)
                     if code != "m":
@@ -354,14 +376,19 @@ class Player(threading.Thread):
                             self.held.add(code)
                         elif code in DOWN_UP:
                             self.held.discard(DOWN_UP[code])
+                    self.tick = time.perf_counter()
                 if self.pause and not self.stop_flag.is_set() and (self.repeats == 0 or run < self.repeats):
                     self._wait_until(time.perf_counter() + self.pause)
+        except Exception:
+            log_error(f"Fout tijdens afspelen bij {self.where}")
         finally:
-            up_of = {v: k for k, v in DOWN_UP.items()}
-            for code in self.held:      # nooit een knop ingedrukt laten bij stoppen
-                send_mouse(PLAY_FLAGS[up_of[code]], 1 if code == "xd" else 0)
-            winmm.timeEndPeriod(1)
-            self.on_done()
+            try:
+                up_of = {v: k for k, v in DOWN_UP.items()}
+                for code in self.held:      # nooit een knop ingedrukt laten bij stoppen
+                    send_mouse(PLAY_FLAGS[up_of[code]], 1 if code == "xd" else 0)
+                winmm.timeEndPeriod(1)
+            finally:
+                self.on_done()
 
     def stop(self):
         self.stop_flag.set()
@@ -460,6 +487,41 @@ class App:
     # ---------- berichten uit achtergrondthreads ----------
     def poll(self):
         try:
+            self._poll()
+        except Exception:
+            log_error("Fout in venster")
+        finally:
+            try:
+                self.root.after(30, self.poll)   # altijd doorgaan, ook na een fout
+            except tk.TclError:
+                pass                             # venster is gesloten
+
+    def _watchdog(self):
+        """Controle vanuit het venster zelf, los van het afspelen."""
+        p = self.player
+        if self.state != "playing" or not p:
+            return
+        now = time.perf_counter()
+        if p.stop_flag.is_set():
+            if now - p.tick > 1.0:          # stop gevraagd maar afspelen reageert niet: toch stoppen
+                self.force_stop(p, "Afspelen gestopt (geforceerd)")
+            return
+        if now - p.tick > 2.0:              # afspelen zit vast
+            log_error(f"Afspelen reageerde niet meer bij {p.where}")
+            p.stop()
+            self.force_stop(p, "Afspelen liep vast en is gestopt (zie muisrecorder.log)")
+
+    def force_stop(self, p, text):
+        if self.player is not p:
+            return
+        self.player = None
+        self.thread.esc_stop(False)
+        self.set_state("idle")
+        self.status.config(text=text)
+
+    def _poll(self):
+        self._watchdog()
+        try:
             while True:
                 kind, val = self.q.get_nowait()
                 if kind == "hotkey":
@@ -477,6 +539,8 @@ class App:
                     total = self.repeats.get()
                     self.status.config(text=f"Afspelen… ronde {val}" + (f" van {total}" if total else " (oneindig)"))
                 elif kind == "done":
+                    if val is not self.player:
+                        continue                 # al eerder (geforceerd) afgehandeld
                     p, self.player = self.player, None
                     self.thread.esc_stop(False)
                     self.set_state("idle")
@@ -500,7 +564,6 @@ class App:
             pass
         if self.state == "recording":
             self.status.config(text=f"● Opnemen… {len(self.thread.recording)} gebeurtenissen")
-        self.root.after(30, self.poll)
 
     def set_state(self, s):
         self.state = s
@@ -554,9 +617,10 @@ class App:
             return
         self.set_state("playing")
         self.thread.esc_stop(True)
-        self.player = Player(self.events, speed, max(0, reps), max(0.0, pause),
-                             lambda r: self.q.put(("progress", r)), lambda: self.q.put(("done", None)))
-        self.player.start()
+        p = Player(self.events, speed, max(0, reps), max(0.0, pause), lambda r: self.q.put(("progress", r)), None)
+        p.on_done = lambda: self.q.put(("done", p))
+        self.player = p
+        p.start()
 
     def save(self):
         if not self.events:
