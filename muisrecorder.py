@@ -1,0 +1,584 @@
+"""
+MuisRecorder - neem je muis op (bewegen, klikken, scrollen) en speel het precies zo af.
+
+Starten:  dubbelklik "Start MuisRecorder.bat"  of  python muisrecorder.py
+Sneltoetsen (werken overal, ook als het venster niet actief is):
+    F9   opname starten / stoppen
+    F10  afspelen starten / stoppen
+
+Alleen Python 3.8+ nodig (standaardbibliotheek, geen pip install).
+"""
+import ctypes
+import json
+import os
+import queue
+import subprocess
+import sys
+import threading
+import time
+import tkinter as tk
+import urllib.parse
+import urllib.request
+from ctypes import wintypes
+from tkinter import filedialog, messagebox, ttk
+
+if sys.platform != "win32":
+    sys.exit("MuisRecorder werkt alleen op Windows.")
+
+VERSION = "1.1.0"
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+# Waar nieuwe versies vandaan komen (GitHub-repository)
+UPDATE_REPO = os.environ.get("MUISRECORDER_REPO", "wander22322/MuisRecorder")
+UPDATE_BASE = os.environ.get("MUISRECORDER_UPDATE_URL",
+                             f"https://api.github.com/repos/{UPDATE_REPO}/contents/")
+UPDATE_INTERVAL = 30 * 60  # elke 30 minuten opnieuw kijken
+
+
+# --------------------------------------------------------------------------------------
+# Automatisch bijwerken
+# --------------------------------------------------------------------------------------
+
+def _version_tuple(v):
+    try:
+        return tuple(int(p) for p in str(v).split("."))
+    except ValueError:
+        return (0,)
+
+
+def _fetch(name, timeout):
+    url = UPDATE_BASE + urllib.parse.quote(name) + f"?ref=main&t={int(time.time())}"
+    req = urllib.request.Request(url, headers={"Accept": "application/vnd.github.raw",
+                                               "User-Agent": "MuisRecorder-updater",
+                                               "Cache-Control": "no-cache"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read()
+
+
+def check_and_install_update(timeout=4):
+    """Kijkt of er een nieuwere versie is en installeert die. Geeft het nieuwe versienummer terug, of None."""
+    try:
+        info = json.loads(_fetch("version.json", timeout))
+        new = str(info["version"])
+        if _version_tuple(new) <= _version_tuple(VERSION):
+            return None
+        files = [f for f in info.get("files", []) if isinstance(f, str)]
+        downloaded = {}
+        for name in files:
+            # alleen gewone bestandsnamen in de app-map, geen paden
+            if os.path.basename(name) != name or name.startswith("."):
+                return None
+            data = _fetch(name, timeout * 3)
+            if name.endswith(".py"):
+                compile(data, name, "exec")  # kapotte download? dan niet installeren
+            downloaded[name] = data
+        if "muisrecorder.py" not in downloaded:
+            return None
+        if f'VERSION = "{new}"'.encode() not in downloaded["muisrecorder.py"]:
+            return None  # versienummers kloppen niet: niet installeren (voorkomt eindeloos herstarten)
+        for name, data in downloaded.items():
+            tmp = os.path.join(APP_DIR, name + ".nieuw")
+            with open(tmp, "wb") as fh:
+                fh.write(data)
+            os.replace(tmp, os.path.join(APP_DIR, name))
+        return new
+    except Exception:
+        return None  # geen internet, GitHub onbereikbaar, enz.: gewoon doorgaan met huidige versie
+
+
+def restart_app():
+    exe = sys.executable
+    if exe.lower().endswith("python.exe"):  # zonder zwart consolevenster herstarten
+        alt = exe[:-10] + "pythonw.exe"
+        if os.path.exists(alt):
+            exe = alt
+    subprocess.Popen([exe, os.path.join(APP_DIR, "muisrecorder.py")], cwd=APP_DIR)
+
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+winmm = ctypes.WinDLL("winmm")
+
+# Zorg dat opgenomen en afgespeelde coördinaten exact gelijk zijn (ook bij schaalinstelling 125%/150%)
+try:
+    user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))  # PER_MONITOR_AWARE_V2
+except Exception:
+    try:
+        ctypes.WinDLL("shcore").SetProcessDpiAwareness(2)
+    except Exception:
+        pass
+
+ULONG_PTR = ctypes.c_size_t
+LRESULT = ctypes.c_ssize_t
+HOOKPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+
+
+class MSLLHOOKSTRUCT(ctypes.Structure):
+    _fields_ = [("pt", wintypes.POINT), ("mouseData", wintypes.DWORD), ("flags", wintypes.DWORD),
+                ("time", wintypes.DWORD), ("dwExtraInfo", ULONG_PTR)]
+
+
+class MOUSEINPUT(ctypes.Structure):
+    _fields_ = [("dx", wintypes.LONG), ("dy", wintypes.LONG), ("mouseData", wintypes.DWORD),
+                ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD), ("dwExtraInfo", ULONG_PTR)]
+
+
+class KEYBDINPUT(ctypes.Structure):
+    _fields_ = [("wVk", wintypes.WORD), ("wScan", wintypes.WORD), ("dwFlags", wintypes.DWORD),
+                ("time", wintypes.DWORD), ("dwExtraInfo", ULONG_PTR)]
+
+
+class _U(ctypes.Union):
+    _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT)]
+
+
+class INPUT(ctypes.Structure):
+    _anonymous_ = ("u",)
+    _fields_ = [("type", wintypes.DWORD), ("u", _U)]
+
+
+user32.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC, wintypes.HINSTANCE, wintypes.DWORD]
+user32.SetWindowsHookExW.restype = wintypes.HHOOK
+user32.CallNextHookEx.argtypes = [wintypes.HHOOK, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM]
+user32.CallNextHookEx.restype = LRESULT
+user32.UnhookWindowsHookEx.argtypes = [wintypes.HHOOK]
+user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+user32.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+user32.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
+user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
+user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+
+WH_MOUSE_LL = 14
+WM_HOTKEY = 0x0312
+WM_APP_HOOK_ON = 0x8001
+WM_APP_HOOK_OFF = 0x8002
+WM_QUIT = 0x0012
+MOD_NOREPEAT = 0x4000
+VK_F9, VK_F10 = 0x78, 0x79
+HOTKEY_REC, HOTKEY_PLAY = 1, 2
+
+# Windows-bericht -> korte code in de opname
+MSG_CODES = {
+    0x0200: "m",                    # bewegen
+    0x0201: "ld", 0x0202: "lu",     # links
+    0x0204: "rd", 0x0205: "ru",     # rechts
+    0x0207: "md", 0x0208: "mu",     # midden
+    0x020A: "w", 0x020E: "hw",      # scrollen verticaal / horizontaal
+    0x020B: "xd", 0x020C: "xu",     # zijknoppen (terug/vooruit)
+}
+# code -> (SendInput-vlag, mouseData)
+PLAY_FLAGS = {
+    "ld": 0x0002, "lu": 0x0004, "rd": 0x0008, "ru": 0x0010, "md": 0x0020, "mu": 0x0040,
+    "xd": 0x0080, "xu": 0x0100, "w": 0x0800, "hw": 0x1000,
+}
+DOWN_UP = {"lu": "ld", "ru": "rd", "mu": "md", "xu": "xd"}
+
+
+def send_mouse(flags, data=0):
+    i = INPUT(type=0)
+    i.mi = MOUSEINPUT(0, 0, data & 0xFFFFFFFF, flags, 0, 0)
+    user32.SendInput(1, ctypes.byref(i), ctypes.sizeof(INPUT))
+
+
+def signed16(v):
+    v &= 0xFFFF
+    return v - 0x10000 if v & 0x8000 else v
+
+
+# --------------------------------------------------------------------------------------
+# Achtergrondthread: muis-hook + globale sneltoetsen
+# --------------------------------------------------------------------------------------
+
+class InputThread(threading.Thread):
+    def __init__(self, events_out):
+        super().__init__(daemon=True)
+        self.out = events_out        # queue naar de GUI
+        self.tid = None
+        self.hook = None
+        self.recording = []
+        self.t0 = 0.0
+        self.ready = threading.Event()
+        self.hotkeys_ok = True
+        self._proc = HOOKPROC(self._hook_proc)   # referentie bewaren, anders ruimt Python hem op
+
+    def _hook_proc(self, n_code, w_param, l_param):
+        if n_code == 0:
+            code = MSG_CODES.get(w_param)
+            if code:
+                s = ctypes.cast(l_param, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
+                if not (s.flags & 0x01):   # geïnjecteerde (nagebootste) invoer niet opnemen
+                    data = 0
+                    if code in ("w", "hw"):
+                        data = signed16(s.mouseData >> 16)
+                    elif code in ("xd", "xu"):
+                        data = (s.mouseData >> 16) & 0xFFFF
+                    self.recording.append((round(time.perf_counter() - self.t0, 4), code, s.pt.x, s.pt.y, data))
+        return user32.CallNextHookEx(None, n_code, w_param, l_param)
+
+    def run(self):
+        self.tid = kernel32.GetCurrentThreadId()
+        ok1 = user32.RegisterHotKey(None, HOTKEY_REC, MOD_NOREPEAT, VK_F9)
+        ok2 = user32.RegisterHotKey(None, HOTKEY_PLAY, MOD_NOREPEAT, VK_F10)
+        self.hotkeys_ok = bool(ok1 and ok2)
+        self.ready.set()
+        msg = wintypes.MSG()
+        while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+            if msg.message == WM_HOTKEY:
+                self.out.put(("hotkey", msg.wParam))
+            elif msg.message == WM_APP_HOOK_ON and not self.hook:
+                self.recording = []
+                self.t0 = time.perf_counter()
+                self.hook = user32.SetWindowsHookExW(WH_MOUSE_LL, self._proc, kernel32.GetModuleHandleW(None), 0)
+                if not self.hook:
+                    self.out.put(("error", "Kon de muis niet volgen (hook geweigerd)."))
+            elif msg.message == WM_APP_HOOK_OFF and self.hook:
+                user32.UnhookWindowsHookEx(self.hook)
+                self.hook = None
+                self.out.put(("recorded", list(self.recording)))
+        if self.hook:
+            user32.UnhookWindowsHookEx(self.hook)
+
+    def start_hook(self):
+        user32.PostThreadMessageW(self.tid, WM_APP_HOOK_ON, 0, 0)
+
+    def stop_hook(self):
+        user32.PostThreadMessageW(self.tid, WM_APP_HOOK_OFF, 0, 0)
+
+    def quit(self):
+        if self.tid:
+            user32.PostThreadMessageW(self.tid, WM_QUIT, 0, 0)
+
+
+# --------------------------------------------------------------------------------------
+# Afspelen
+# --------------------------------------------------------------------------------------
+
+def clean_recording(events, trim_last_click):
+    """Haalt klikken op de eigen knoppen weg: losse 'loslaten' aan het begin en de stopklik aan het eind."""
+    out, down = [], set()
+    for ev in events:
+        code = ev[1]
+        if code in DOWN_UP and DOWN_UP[code] not in down:
+            continue  # loslaten zonder indrukken (klik op "Opnemen")
+        if code in DOWN_UP.values():
+            down.add(code)
+        elif code in DOWN_UP:
+            down.discard(DOWN_UP[code])
+        out.append(ev)
+    if trim_last_click:
+        for i in range(len(out) - 1, -1, -1):
+            if out[i][1] == "ld":
+                out = out[:i]
+                break
+    # knoppen die nog ingedrukt zijn aan het eind netjes loslaten
+    if out:
+        t_end = out[-1][0]
+        pressed = []
+        for ev in out:
+            if ev[1] in DOWN_UP.values():
+                pressed.append(ev[1])
+            elif ev[1] in DOWN_UP and DOWN_UP[ev[1]] in pressed:
+                pressed.remove(DOWN_UP[ev[1]])
+        up_of = {v: k for k, v in DOWN_UP.items()}
+        for p in pressed:
+            out.append((t_end, up_of[p], out[-1][2], out[-1][3], 0))
+    return out
+
+
+class Player(threading.Thread):
+    def __init__(self, events, speed, repeats, pause_between, on_progress, on_done):
+        super().__init__(daemon=True)
+        self.events, self.speed, self.repeats, self.pause = events, max(0.05, speed), repeats, pause_between
+        self.on_progress, self.on_done = on_progress, on_done
+        self.stop_flag = threading.Event()
+        self.held = set()
+
+    def _wait_until(self, target):
+        while not self.stop_flag.is_set():
+            left = target - time.perf_counter()
+            if left <= 0:
+                return True
+            time.sleep(min(left, 0.05) if left > 0.003 else 0)
+        return False
+
+    def run(self):
+        winmm.timeBeginPeriod(1)  # nauwkeurige timing
+        try:
+            run = 0
+            while not self.stop_flag.is_set() and (self.repeats == 0 or run < self.repeats):
+                run += 1
+                self.on_progress(run)
+                start = time.perf_counter()
+                for t, code, x, y, data in self.events:
+                    if not self._wait_until(start + t / self.speed):
+                        break
+                    user32.SetCursorPos(x, y)
+                    if code != "m":
+                        send_mouse(PLAY_FLAGS[code], data)
+                        if code in DOWN_UP.values():
+                            self.held.add(code)
+                        elif code in DOWN_UP:
+                            self.held.discard(DOWN_UP[code])
+                if self.pause and (self.repeats == 0 or run < self.repeats):
+                    self._wait_until(time.perf_counter() + self.pause)
+        finally:
+            up_of = {v: k for k, v in DOWN_UP.items()}
+            for code in self.held:      # nooit een knop ingedrukt laten bij stoppen
+                send_mouse(PLAY_FLAGS[up_of[code]], 1 if code == "xd" else 0)
+            winmm.timeEndPeriod(1)
+            self.on_done()
+
+    def stop(self):
+        self.stop_flag.set()
+
+
+# --------------------------------------------------------------------------------------
+# Venster
+# --------------------------------------------------------------------------------------
+
+class App:
+    def __init__(self, root):
+        self.root = root
+        self.q = queue.Queue()
+        self.events = []
+        self.state = "idle"     # idle / recording / playing
+        self.player = None
+        self.stop_via_button = False
+        self.file = None
+
+        root.title(f"MuisRecorder {VERSION}")
+        root.resizable(False, False)
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        style = ttk.Style()
+        try:
+            style.theme_use("vista")
+        except tk.TclError:
+            pass
+        style.configure("Big.TButton", font=("Segoe UI", 11), padding=(10, 8))
+        style.configure("Status.TLabel", font=("Segoe UI", 12, "bold"))
+
+        f = ttk.Frame(root, padding=14)
+        f.grid()
+
+        self.status = ttk.Label(f, text="Klaar", style="Status.TLabel")
+        self.status.grid(row=0, column=0, columnspan=2, sticky="w")
+        self.info = ttk.Label(f, text="Nog geen opname", foreground="#666")
+        self.info.grid(row=1, column=0, columnspan=2, sticky="w", pady=(0, 10))
+
+        self.btn_rec = ttk.Button(f, text="⏺  Opnemen  (F9)", style="Big.TButton", command=self.toggle_record)
+        self.btn_rec.grid(row=2, column=0, sticky="ew", padx=(0, 6))
+        self.btn_play = ttk.Button(f, text="▶  Afspelen  (F10)", style="Big.TButton", command=self.toggle_play)
+        self.btn_play.grid(row=2, column=1, sticky="ew")
+
+        opts = ttk.LabelFrame(f, text="Afspelen", padding=10)
+        opts.grid(row=3, column=0, columnspan=2, sticky="ew", pady=12)
+
+        ttk.Label(opts, text="Snelheid").grid(row=0, column=0, sticky="w")
+        self.speed = tk.DoubleVar(value=1.0)
+        self.speed_lbl = ttk.Label(opts, text="1.00×", width=6)
+        ttk.Scale(opts, from_=0.25, to=4.0, variable=self.speed, length=200,
+                  command=lambda v: self.speed_lbl.config(text=f"{float(v):.2f}×")).grid(row=0, column=1, padx=6)
+        self.speed_lbl.grid(row=0, column=2)
+        ttk.Button(opts, text="1×", width=3, command=lambda: (self.speed.set(1.0), self.speed_lbl.config(text="1.00×"))
+                   ).grid(row=0, column=3)
+
+        ttk.Label(opts, text="Herhalen").grid(row=1, column=0, sticky="w", pady=(8, 0))
+        self.repeats = tk.IntVar(value=1)
+        ttk.Spinbox(opts, from_=0, to=100000, textvariable=self.repeats, width=8).grid(
+            row=1, column=1, sticky="w", padx=6, pady=(8, 0))
+        ttk.Label(opts, text="0 = oneindig", foreground="#666").grid(row=1, column=2, columnspan=2, sticky="w", pady=(8, 0))
+
+        ttk.Label(opts, text="Pauze tussen").grid(row=2, column=0, sticky="w", pady=(8, 0))
+        self.pause = tk.DoubleVar(value=0.0)
+        ttk.Spinbox(opts, from_=0, to=3600, increment=0.5, textvariable=self.pause, width=8).grid(
+            row=2, column=1, sticky="w", padx=6, pady=(8, 0))
+        ttk.Label(opts, text="seconden", foreground="#666").grid(row=2, column=2, columnspan=2, sticky="w", pady=(8, 0))
+
+        self.hide = tk.BooleanVar(value=True)
+        ttk.Checkbutton(opts, text="Venster verbergen tijdens opnemen/afspelen", variable=self.hide).grid(
+            row=3, column=0, columnspan=4, sticky="w", pady=(10, 0))
+        self.ontop = tk.BooleanVar(value=False)
+        ttk.Checkbutton(opts, text="Altijd bovenop", variable=self.ontop,
+                        command=lambda: root.attributes("-topmost", self.ontop.get())).grid(
+            row=4, column=0, columnspan=4, sticky="w")
+
+        files = ttk.Frame(f)
+        files.grid(row=4, column=0, columnspan=2, sticky="ew")
+        for i, (txt, cmd) in enumerate([("Opslaan…", self.save), ("Openen…", self.load), ("Wissen", self.clear)]):
+            ttk.Button(files, text=txt, command=cmd).grid(row=0, column=i, padx=(0, 6))
+
+        ttk.Label(f, text="F9 = opname starten/stoppen   ·   F10 = afspelen starten/stoppen",
+                  foreground="#666").grid(row=5, column=0, columnspan=2, pady=(12, 0))
+        self.update_btn = ttk.Button(f, text="", command=self.restart)
+        self.pending_update = None
+        threading.Thread(target=self._update_loop, daemon=True).start()
+
+        self.thread = InputThread(self.q)
+        self.thread.start()
+        self.thread.ready.wait(2)
+        if not self.thread.hotkeys_ok:
+            messagebox.showwarning("MuisRecorder", "F9/F10 zijn al in gebruik door een ander programma.\n"
+                                                   "Gebruik de knoppen in het venster.")
+        self.root.after(30, self.poll)
+
+    # ---------- berichten uit achtergrondthreads ----------
+    def poll(self):
+        try:
+            while True:
+                kind, val = self.q.get_nowait()
+                if kind == "hotkey":
+                    if val == HOTKEY_REC:
+                        self.toggle_record(from_hotkey=True)
+                    elif val == HOTKEY_PLAY:
+                        self.toggle_play()
+                elif kind == "recorded":
+                    self.events = clean_recording(val, self.stop_via_button)
+                    self.set_state("idle")
+                    self.status.config(text="Opname klaar")
+                elif kind == "progress":
+                    total = self.repeats.get()
+                    self.status.config(text=f"Afspelen… ronde {val}" + (f" van {total}" if total else " (oneindig)"))
+                elif kind == "done":
+                    self.player = None
+                    self.set_state("idle")
+                    self.status.config(text="Afspelen klaar")
+                elif kind == "update":
+                    self.pending_update = val
+                    if self.state == "idle" and not self.events:
+                        self.restart()  # niets te verliezen: meteen de nieuwe versie starten
+                        return
+                    self.update_btn.config(text=f"⟳  Versie {val} is geïnstalleerd: nu herstarten")
+                    self.update_btn.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+                elif kind == "error":
+                    self.set_state("idle")
+                    messagebox.showerror("MuisRecorder", val)
+        except queue.Empty:
+            pass
+        if self.state == "recording":
+            self.status.config(text=f"● Opnemen… {len(self.thread.recording)} gebeurtenissen")
+        self.root.after(30, self.poll)
+
+    def set_state(self, s):
+        self.state = s
+        self.btn_rec.config(text="■  Stop opname  (F9)" if s == "recording" else "⏺  Opnemen  (F9)",
+                            state="disabled" if s == "playing" else "normal")
+        self.btn_play.config(text="■  Stop  (F10)" if s == "playing" else "▶  Afspelen  (F10)",
+                             state="disabled" if s == "recording" else "normal")
+        if s == "idle":
+            self.root.deiconify()
+            self.update_info()
+        elif self.hide.get():
+            self.root.iconify()
+
+    def update_info(self):
+        if not self.events:
+            self.info.config(text="Nog geen opname")
+            return
+        clicks = sum(1 for e in self.events if e[1] in ("ld", "rd", "md", "xd"))
+        scrolls = sum(1 for e in self.events if e[1] in ("w", "hw"))
+        name = f"  ·  {os.path.basename(self.file)}" if self.file else ""
+        self.info.config(text=f"Duur {self.events[-1][0]:.1f} s  ·  {len(self.events)} gebeurtenissen  ·  "
+                              f"{clicks} klikken  ·  {scrolls} scrolls{name}")
+
+    # ---------- acties ----------
+    def toggle_record(self, from_hotkey=False):
+        if self.state == "playing":
+            return
+        if self.state == "recording":
+            self.stop_via_button = not from_hotkey
+            self.thread.stop_hook()
+            self.status.config(text="Opname verwerken…")
+        else:
+            self.file = None
+            self.set_state("recording")
+            self.thread.start_hook()
+
+    def toggle_play(self):
+        if self.state == "recording":
+            return
+        if self.state == "playing":
+            if self.player:
+                self.player.stop()
+            return
+        if not self.events:
+            self.status.config(text="Neem eerst iets op (F9)")
+            return
+        try:
+            speed, reps, pause = float(self.speed.get()), int(self.repeats.get()), float(self.pause.get())
+        except (tk.TclError, ValueError):
+            messagebox.showerror("MuisRecorder", "Controleer snelheid, herhalingen en pauze.")
+            return
+        self.set_state("playing")
+        self.player = Player(self.events, speed, max(0, reps), max(0.0, pause),
+                             lambda r: self.q.put(("progress", r)), lambda: self.q.put(("done", None)))
+        self.player.start()
+
+    def save(self):
+        if not self.events:
+            return
+        path = filedialog.asksaveasfilename(defaultextension=".muis", filetypes=[("Muisopname", "*.muis"), ("JSON", "*.json")])
+        if path:
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump({"app": "MuisRecorder", "version": 1, "events": self.events}, fh)
+            self.file = path
+            self.update_info()
+
+    def load(self):
+        if self.state != "idle":
+            return
+        path = filedialog.askopenfilename(filetypes=[("Muisopname", "*.muis *.json"), ("Alle bestanden", "*.*")])
+        if not path:
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            events = [(float(t), str(c), int(x), int(y), int(d)) for t, c, x, y, d in data["events"]]
+            if any(c != "m" and c not in PLAY_FLAGS for _, c, _, _, _ in events):
+                raise ValueError("onbekende gebeurtenis")
+        except Exception as e:
+            messagebox.showerror("MuisRecorder", f"Kan dit bestand niet openen:\n{e}")
+            return
+        self.events, self.file = events, path
+        self.update_info()
+        self.status.config(text="Opname geladen")
+
+    def clear(self):
+        if self.state == "idle":
+            self.events, self.file = [], None
+            self.update_info()
+            self.status.config(text="Klaar")
+
+    def _update_loop(self):
+        while True:
+            time.sleep(UPDATE_INTERVAL)
+            if self.pending_update:
+                return
+            new = check_and_install_update()
+            if new:
+                self.q.put(("update", new))
+                return
+
+    def restart(self):
+        if self.state != "idle":
+            return
+        if self.events and not self.file and not messagebox.askyesno(
+                "MuisRecorder", "Je huidige opname is niet opgeslagen en gaat verloren. Toch herstarten?"):
+            return
+        self.close()
+        restart_app()
+
+    def close(self):
+        if self.player:
+            self.player.stop()
+        self.thread.quit()
+        self.root.destroy()
+
+
+if __name__ == "__main__":
+    # Bij het opstarten eerst kijken of er een nieuwe versie is (max. een paar seconden)
+    if "--geen-update" not in sys.argv and check_and_install_update():
+        restart_app()
+        sys.exit(0)
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
