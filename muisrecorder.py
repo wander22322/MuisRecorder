@@ -25,7 +25,7 @@ from tkinter import filedialog, messagebox, ttk
 if sys.platform != "win32":
     sys.exit("MuisRecorder werkt alleen op Windows.")
 
-VERSION = "1.2.2"
+VERSION = "1.3.0"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 # Waar nieuwe versies vandaan komen (GitHub-repository)
 UPDATE_REPO = os.environ.get("MUISRECORDER_REPO", "wander22322/MuisRecorder")
@@ -165,6 +165,7 @@ user32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
 user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
 user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
 user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+user32.GetSystemMetrics.argtypes = [ctypes.c_int]
 kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
 kernel32.GetModuleHandleW.restype = wintypes.HMODULE
 
@@ -204,6 +205,22 @@ def send_mouse(flags, data=0):
     user32.SendInput(1, ctypes.byref(i), ctypes.sizeof(INPUT))
 
 
+MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_ABSOLUTE = 0x0001, 0x4000, 0x8000
+
+
+def send_mouse_at(x, y, flags=0, data=0):
+    """Echte muisbeweging naar (x, y) nabootsen, eventueel samen met klik/loslaten/scrollen.
+    Zo zien programma's ook slepen (knop ingedrukt + bewegen) precies zoals jij het deed."""
+    vx, vy = user32.GetSystemMetrics(76), user32.GetSystemMetrics(77)       # linksboven alle schermen
+    vw, vh = user32.GetSystemMetrics(78), user32.GetSystemMetrics(79)       # breedte/hoogte alle schermen
+    nx = round((x - vx) * 65535 / max(1, vw - 1))
+    ny = round((y - vy) * 65535 / max(1, vh - 1))
+    i = INPUT(type=0)
+    i.mi = MOUSEINPUT(max(0, min(65535, nx)), max(0, min(65535, ny)), data & 0xFFFFFFFF,
+                      MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | flags, 0, 0)
+    user32.SendInput(1, ctypes.byref(i), ctypes.sizeof(INPUT))
+
+
 def signed16(v):
     v &= 0xFFFF
     return v - 0x10000 if v & 0x8000 else v
@@ -223,14 +240,35 @@ class InputThread(threading.Thread):
         self.t0 = 0.0
         self.ready = threading.Event()
         self.hotkeys_ok = True
+        self.mode = None               # "record" = opnemen, "watch" = tijdens afspelen op jouw muis letten
+        self.watch_cb = None
+        self._wprev = None
+        self._wdist = 0
         self._proc = HOOKPROC(self._hook_proc)   # referentie bewaren, anders ruimt Python hem op
+
+    def _watch(self, code, s):
+        """Tijdens afspelen: komt er invoer van je échte muis, dan stoppen we."""
+        if code == "m":
+            if self._wprev is not None:
+                self._wdist += abs(s.pt.x - self._wprev[0]) + abs(s.pt.y - self._wprev[1])
+            self._wprev = (s.pt.x, s.pt.y)
+            hit = self._wdist > 20
+        else:
+            hit = code in ("ld", "rd", "md", "xd", "w", "hw")
+        if hit and self.watch_cb:
+            cb, self.watch_cb = self.watch_cb, None
+            cb()
 
     def _hook_proc(self, n_code, w_param, l_param):
         if n_code == 0:
             code = MSG_CODES.get(w_param)
             if code:
                 s = ctypes.cast(l_param, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
-                if not (s.flags & 0x01):   # geïnjecteerde (nagebootste) invoer niet opnemen
+                if s.flags & 0x01:
+                    pass                    # nagebootste invoer (van het afspelen zelf): negeren
+                elif self.mode == "watch":
+                    self._watch(code, s)
+                elif self.mode == "record":
                     data = 0
                     if code in ("w", "hw"):
                         data = signed16(s.mouseData >> 16)
@@ -249,17 +287,24 @@ class InputThread(threading.Thread):
         while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
             if msg.message == WM_HOTKEY:
                 self.out.put(("hotkey", msg.wParam))
-            elif msg.message == WM_APP_HOOK_ON and not self.hook:
+            elif msg.message == WM_APP_HOOK_ON:
+                self.mode = "watch" if msg.wParam == 1 else "record"
                 self.recording = []
+                self._wprev, self._wdist = None, 0
                 self.t0 = time.perf_counter()
-                self.hook = user32.SetWindowsHookExW(WH_MOUSE_LL, self._proc, kernel32.GetModuleHandleW(None), 0)
                 if not self.hook:
+                    self.hook = user32.SetWindowsHookExW(WH_MOUSE_LL, self._proc, kernel32.GetModuleHandleW(None), 0)
+                if not self.hook and self.mode == "record":
                     self.out.put(("error", "Kon de muis niet volgen (hook geweigerd)."))
             elif msg.message == WM_APP_HOOK_OFF:
+                was = self.mode
+                self.mode = None
+                self.watch_cb = None
                 if self.hook:
                     user32.UnhookWindowsHookEx(self.hook)
                     self.hook = None
-                self.out.put(("recorded", list(self.recording)))  # altijd antwoorden, anders blijft "opnemen" hangen
+                if was != "watch":
+                    self.out.put(("recorded", list(self.recording)))  # altijd antwoorden, anders blijft "opnemen" hangen
             elif msg.message == WM_APP_ESC_ON:
                 user32.RegisterHotKey(None, HOTKEY_ESC, MOD_NOREPEAT, VK_ESCAPE)
             elif msg.message == WM_APP_ESC_OFF:
@@ -269,6 +314,10 @@ class InputThread(threading.Thread):
 
     def start_hook(self):
         user32.PostThreadMessageW(self.tid, WM_APP_HOOK_ON, 0, 0)
+
+    def start_watch(self, callback):
+        self.watch_cb = callback
+        user32.PostThreadMessageW(self.tid, WM_APP_HOOK_ON, 1, 0)
 
     def stop_hook(self):
         user32.PostThreadMessageW(self.tid, WM_APP_HOOK_OFF, 0, 0)
@@ -325,35 +374,17 @@ class Player(threading.Thread):
         self.on_progress, self.on_done = on_progress, on_done
         self.stop_flag = threading.Event()
         self.held = set()
-        self.last_pos = None          # waar wij de muis het laatst neerzetten
         self.stopped_by_user = False
         self.tick = time.perf_counter()   # hartslag: laat het venster zien dat het afspelen nog loopt
         self.where = "start"
 
-    @staticmethod
-    def _cursor():
-        p = wintypes.POINT()
-        user32.GetCursorPos(ctypes.byref(p))
-        return p.x, p.y
-
-    def _user_moved(self):
-        """Beweeg je zelf de muis tijdens het afspelen, dan stopt het afspelen meteen."""
-        if self.last_pos is None:
-            return False
-        x, y = self._cursor()
-        if self.held:
-            # Tijdens slepen (knop ingedrukt) verschuiven programma's de muis soms zelf.
-            # Dan niet stoppen: gewoon doorgaan. Stoppen kan dan met Esc of F10.
-            self.last_pos = (x, y)
-            return False
-        if abs(x - self.last_pos[0]) + abs(y - self.last_pos[1]) > 25:
-            self.stopped_by_user = True
-            self.stop_flag.set()
-            return True
-        return False
+    def user_stop(self):
+        """Aangeroepen als je je échte muis gebruikt tijdens het afspelen."""
+        self.stopped_by_user = True
+        self.stop_flag.set()
 
     def _wait_until(self, target):
-        while not self.stop_flag.is_set() and not self._user_moved():
+        while not self.stop_flag.is_set():
             self.tick = time.perf_counter()
             left = target - time.perf_counter()
             if left <= 0:
@@ -373,10 +404,9 @@ class Player(threading.Thread):
                     if not self._wait_until(start + t / self.speed):
                         break
                     self.where = f"gebeurtenis {i + 1}/{len(self.events)} ({code} op {x},{y})"
-                    user32.SetCursorPos(x, y)
-                    self.last_pos = self._cursor()  # echte positie (kan afwijken bij een ander scherm)
+                    # Bewegen + eventuele klik in één echte muisactie, zodat slepen precies wordt nagedaan
+                    send_mouse_at(x, y, 0 if code == "m" else PLAY_FLAGS[code], data)
                     if code != "m":
-                        send_mouse(PLAY_FLAGS[code], data)
                         if code in DOWN_UP.values():
                             self.held.add(code)
                         elif code in DOWN_UP:
@@ -475,8 +505,7 @@ class App:
             ttk.Button(files, text=txt, command=cmd).grid(row=0, column=i, padx=(0, 6))
 
         ttk.Label(f, text="F9 = opname starten/stoppen   ·   F10 = afspelen starten/stoppen\n"
-                          "Afspelen stoppen kan ook met Esc of door zelf de muis te bewegen\n"
-                          "(tijdens slepen gaat hij gewoon door; stoppen dan met Esc of F10)",
+                          "Afspelen stoppen kan ook met Esc of door zelf je muis te bewegen",
                   foreground="#666", justify="center").grid(row=5, column=0, columnspan=2, pady=(12, 0))
         self.update_btn = ttk.Button(f, text="", command=self.restart)
         self.pending_update = None
@@ -522,6 +551,7 @@ class App:
             return
         self.player = None
         self.thread.esc_stop(False)
+        self.thread.stop_hook()
         self.set_state("idle")
         self.status.config(text=text)
 
@@ -549,6 +579,7 @@ class App:
                         continue                 # al eerder (geforceerd) afgehandeld
                     p, self.player = self.player, None
                     self.thread.esc_stop(False)
+                    self.thread.stop_hook()
                     self.set_state("idle")
                     if p and p.stopped_by_user:
                         self.status.config(text="Gestopt omdat je de muis bewoog")
@@ -626,6 +657,7 @@ class App:
         p = Player(self.events, speed, max(0, reps), max(0.0, pause), lambda r: self.q.put(("progress", r)), None)
         p.on_done = lambda: self.q.put(("done", p))
         self.player = p
+        self.thread.start_watch(p.user_stop)   # je echte muis gebruiken = stoppen
         p.start()
 
     def save(self):
