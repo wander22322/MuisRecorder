@@ -12,5 +12,8 @@ Neem je muis op (bewegen, klikken, scrollen) en speel het precies zo af. Voor Wi
 - Snelheid (0,25×–4×), herhalen (0 = oneindig), pauze tussen herhalingen
 - Opnames opslaan/openen als `.muis`-bestand
 
+## Administrator
+Bij het starten vraagt Windows of MuisRecorder als administrator mag draaien. Zeg **Ja**: dan werkt afspelen ook in vensters die zelf als administrator draaien (zoals Taakbeheer). Zeg je **Nee**, dan start hij gewoon zonder.
+
 ## Automatisch bijwerken
 Bij het opstarten (en daarna elk half uur) kijkt de app hier of er een nieuwere versie is en installeert die zelf.
