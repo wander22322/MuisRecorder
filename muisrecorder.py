@@ -25,7 +25,7 @@ from tkinter import filedialog, messagebox, ttk
 if sys.platform != "win32":
     sys.exit("MuisRecorder werkt alleen op Windows.")
 
-VERSION = "1.1.1"
+VERSION = "1.2.0"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 # Waar nieuwe versies vandaan komen (GitHub-repository)
 UPDATE_REPO = os.environ.get("MUISRECORDER_REPO", "wander22322/MuisRecorder")
@@ -143,6 +143,8 @@ user32.UnhookWindowsHookEx.argtypes = [wintypes.HHOOK]
 user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
 user32.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
 user32.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
+user32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
 user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
 user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
 kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
@@ -152,6 +154,10 @@ WH_MOUSE_LL = 14
 WM_HOTKEY = 0x0312
 WM_APP_HOOK_ON = 0x8001
 WM_APP_HOOK_OFF = 0x8002
+WM_APP_ESC_ON = 0x8003
+WM_APP_ESC_OFF = 0x8004
+VK_ESCAPE = 0x1B
+HOTKEY_ESC = 3
 WM_QUIT = 0x0012
 MOD_NOREPEAT = 0x4000
 VK_F9, VK_F10 = 0x78, 0x79
@@ -231,10 +237,15 @@ class InputThread(threading.Thread):
                 self.hook = user32.SetWindowsHookExW(WH_MOUSE_LL, self._proc, kernel32.GetModuleHandleW(None), 0)
                 if not self.hook:
                     self.out.put(("error", "Kon de muis niet volgen (hook geweigerd)."))
-            elif msg.message == WM_APP_HOOK_OFF and self.hook:
-                user32.UnhookWindowsHookEx(self.hook)
-                self.hook = None
-                self.out.put(("recorded", list(self.recording)))
+            elif msg.message == WM_APP_HOOK_OFF:
+                if self.hook:
+                    user32.UnhookWindowsHookEx(self.hook)
+                    self.hook = None
+                self.out.put(("recorded", list(self.recording)))  # altijd antwoorden, anders blijft "opnemen" hangen
+            elif msg.message == WM_APP_ESC_ON:
+                user32.RegisterHotKey(None, HOTKEY_ESC, MOD_NOREPEAT, VK_ESCAPE)
+            elif msg.message == WM_APP_ESC_OFF:
+                user32.UnregisterHotKey(None, HOTKEY_ESC)
         if self.hook:
             user32.UnhookWindowsHookEx(self.hook)
 
@@ -243,6 +254,10 @@ class InputThread(threading.Thread):
 
     def stop_hook(self):
         user32.PostThreadMessageW(self.tid, WM_APP_HOOK_OFF, 0, 0)
+
+    def esc_stop(self, on):
+        """Esc werkt alleen als stoptoets tijdens het afspelen (daarbuiten is Esc gewoon van jou)."""
+        user32.PostThreadMessageW(self.tid, WM_APP_ESC_ON if on else WM_APP_ESC_OFF, 0, 0)
 
     def quit(self):
         if self.tid:
@@ -292,13 +307,32 @@ class Player(threading.Thread):
         self.on_progress, self.on_done = on_progress, on_done
         self.stop_flag = threading.Event()
         self.held = set()
+        self.last_pos = None          # waar wij de muis het laatst neerzetten
+        self.stopped_by_user = False
+
+    @staticmethod
+    def _cursor():
+        p = wintypes.POINT()
+        user32.GetCursorPos(ctypes.byref(p))
+        return p.x, p.y
+
+    def _user_moved(self):
+        """Beweeg je zelf de muis tijdens het afspelen, dan stopt het afspelen meteen."""
+        if self.last_pos is None:
+            return False
+        x, y = self._cursor()
+        if abs(x - self.last_pos[0]) + abs(y - self.last_pos[1]) > 25:
+            self.stopped_by_user = True
+            self.stop_flag.set()
+            return True
+        return False
 
     def _wait_until(self, target):
-        while not self.stop_flag.is_set():
+        while not self.stop_flag.is_set() and not self._user_moved():
             left = target - time.perf_counter()
             if left <= 0:
                 return True
-            time.sleep(min(left, 0.05) if left > 0.003 else 0)
+            time.sleep(min(left, 0.02) if left > 0.003 else 0)
         return False
 
     def run(self):
@@ -313,13 +347,14 @@ class Player(threading.Thread):
                     if not self._wait_until(start + t / self.speed):
                         break
                     user32.SetCursorPos(x, y)
+                    self.last_pos = self._cursor()  # echte positie (kan afwijken bij een ander scherm)
                     if code != "m":
                         send_mouse(PLAY_FLAGS[code], data)
                         if code in DOWN_UP.values():
                             self.held.add(code)
                         elif code in DOWN_UP:
                             self.held.discard(DOWN_UP[code])
-                if self.pause and (self.repeats == 0 or run < self.repeats):
+                if self.pause and not self.stop_flag.is_set() and (self.repeats == 0 or run < self.repeats):
                     self._wait_until(time.perf_counter() + self.pause)
         finally:
             up_of = {v: k for k, v in DOWN_UP.items()}
@@ -407,8 +442,9 @@ class App:
         for i, (txt, cmd) in enumerate([("Opslaan…", self.save), ("Openen…", self.load), ("Wissen", self.clear)]):
             ttk.Button(files, text=txt, command=cmd).grid(row=0, column=i, padx=(0, 6))
 
-        ttk.Label(f, text="F9 = opname starten/stoppen   ·   F10 = afspelen starten/stoppen",
-                  foreground="#666").grid(row=5, column=0, columnspan=2, pady=(12, 0))
+        ttk.Label(f, text="F9 = opname starten/stoppen   ·   F10 = afspelen starten/stoppen\n"
+                          "Afspelen stoppen kan ook met Esc of door zelf de muis te bewegen",
+                  foreground="#666", justify="center").grid(row=5, column=0, columnspan=2, pady=(12, 0))
         self.update_btn = ttk.Button(f, text="", command=self.restart)
         self.pending_update = None
         threading.Thread(target=self._update_loop, daemon=True).start()
@@ -431,6 +467,8 @@ class App:
                         self.toggle_record(from_hotkey=True)
                     elif val == HOTKEY_PLAY:
                         self.toggle_play()
+                    elif val == HOTKEY_ESC and self.state == "playing" and self.player:
+                        self.player.stop()
                 elif kind == "recorded":
                     self.events = clean_recording(val, self.stop_via_button)
                     self.set_state("idle")
@@ -439,9 +477,15 @@ class App:
                     total = self.repeats.get()
                     self.status.config(text=f"Afspelen… ronde {val}" + (f" van {total}" if total else " (oneindig)"))
                 elif kind == "done":
-                    self.player = None
+                    p, self.player = self.player, None
+                    self.thread.esc_stop(False)
                     self.set_state("idle")
-                    self.status.config(text="Afspelen klaar")
+                    if p and p.stopped_by_user:
+                        self.status.config(text="Gestopt omdat je de muis bewoog")
+                    elif p and p.stop_flag.is_set():
+                        self.status.config(text="Afspelen gestopt")
+                    else:
+                        self.status.config(text="Afspelen klaar")
                 elif kind == "update":
                     self.pending_update = val
                     if self.state == "idle" and not self.events:
@@ -509,6 +553,7 @@ class App:
             messagebox.showerror("MuisRecorder", "Controleer snelheid, herhalingen en pauze.")
             return
         self.set_state("playing")
+        self.thread.esc_stop(True)
         self.player = Player(self.events, speed, max(0, reps), max(0.0, pause),
                              lambda r: self.q.put(("progress", r)), lambda: self.q.put(("done", None)))
         self.player.start()
