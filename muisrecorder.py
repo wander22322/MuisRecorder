@@ -25,7 +25,7 @@ from tkinter import filedialog, messagebox, ttk
 if sys.platform != "win32":
     sys.exit("MuisRecorder werkt alleen op Windows.")
 
-VERSION = "1.3.2"
+VERSION = "1.4.0"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 # Waar nieuwe versies vandaan komen (GitHub-repository)
 UPDATE_REPO = os.environ.get("MUISRECORDER_REPO", "wander22322/MuisRecorder")
@@ -169,6 +169,88 @@ user32.GetSystemMetrics.argtypes = [ctypes.c_int]
 kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
 kernel32.GetModuleHandleW.restype = wintypes.HMODULE
 
+
+# ---- Game-stand: ruwe muisbewegingen (hoeveel de muis verschuift, ook als hij verborgen is) ----
+class RAWINPUTDEVICE(ctypes.Structure):
+    _fields_ = [("usUsagePage", wintypes.USHORT), ("usUsage", wintypes.USHORT),
+                ("dwFlags", wintypes.DWORD), ("hwndTarget", wintypes.HWND)]
+
+
+class RAWINPUTHEADER(ctypes.Structure):
+    _fields_ = [("dwType", wintypes.DWORD), ("dwSize", wintypes.DWORD),
+                ("hDevice", wintypes.HANDLE), ("wParam", wintypes.WPARAM)]
+
+
+class RAWMOUSE(ctypes.Structure):
+    _fields_ = [("usFlags", wintypes.USHORT), ("_pad", wintypes.USHORT),
+                ("usButtonFlags", wintypes.USHORT), ("usButtonData", wintypes.USHORT),
+                ("ulRawButtons", wintypes.ULONG), ("lLastX", wintypes.LONG), ("lLastY", wintypes.LONG),
+                ("ulExtraInformation", wintypes.ULONG)]
+
+
+class RAWINPUT(ctypes.Structure):
+    _fields_ = [("header", RAWINPUTHEADER), ("mouse", RAWMOUSE)]
+
+
+class CURSORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("flags", wintypes.DWORD),
+                ("hCursor", wintypes.HANDLE), ("ptScreenPos", wintypes.POINT)]
+
+
+WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+
+
+class WNDCLASSW(ctypes.Structure):
+    _fields_ = [("style", wintypes.UINT), ("lpfnWndProc", WNDPROC), ("cbClsExtra", ctypes.c_int),
+                ("cbWndExtra", ctypes.c_int), ("hInstance", wintypes.HINSTANCE), ("hIcon", wintypes.HICON),
+                ("hCursor", wintypes.HANDLE), ("hbrBackground", wintypes.HBRUSH),
+                ("lpszMenuName", wintypes.LPCWSTR), ("lpszClassName", wintypes.LPCWSTR)]
+
+
+user32.RegisterRawInputDevices.argtypes = [ctypes.POINTER(RAWINPUTDEVICE), wintypes.UINT, wintypes.UINT]
+user32.GetRawInputData.argtypes = [wintypes.HANDLE, wintypes.UINT, ctypes.c_void_p,
+                                   ctypes.POINTER(wintypes.UINT), wintypes.UINT]
+user32.GetRawInputData.restype = wintypes.UINT
+user32.GetCursorInfo.argtypes = [ctypes.POINTER(CURSORINFO)]
+user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+user32.DefWindowProcW.restype = LRESULT
+user32.RegisterClassW.argtypes = [ctypes.POINTER(WNDCLASSW)]
+user32.CreateWindowExW.argtypes = [wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+                                   ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                   wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID]
+user32.CreateWindowExW.restype = wintypes.HWND
+user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+
+WM_INPUT = 0x00FF
+RID_INPUT = 0x10000003
+RIDEV_INPUTSINK, RIDEV_REMOVE = 0x00000100, 0x00000001
+HWND_MESSAGE = wintypes.HWND(-3)
+MAGIC = 0x4D524543            # kenmerk op onze eigen nagebootste muisacties ("MREC")
+TEST_RECORD_OWN = False       # alleen voor tests: onze eigen nagebootste acties toch opnemen
+
+
+def is_real(injected, extra):
+    """Echte muis = niet nagebootst. Andere programma's die de muis nabootsen tellen niet mee."""
+    if not injected:
+        return True
+    return TEST_RECORD_OWN and extra == MAGIC
+
+
+def cursor_hidden():
+    """1 als de muisaanwijzer verborgen is (zoals in een 3D-spel), anders 0."""
+    ci = CURSORINFO()
+    ci.cbSize = ctypes.sizeof(CURSORINFO)
+    if not user32.GetCursorInfo(ctypes.byref(ci)):
+        return 0
+    return 0 if (ci.flags & 1) and ci.hCursor else 1
+
+
+def send_mouse_rel(dx, dy):
+    """Muis een stukje verschuiven (zoals een spel het leest), zonder vaste plek op het scherm."""
+    i = INPUT(type=0)
+    i.mi = MOUSEINPUT(int(dx), int(dy), 0, 0x0001, 0, MAGIC)
+    user32.SendInput(1, ctypes.byref(i), ctypes.sizeof(INPUT))
+
 WH_MOUSE_LL = 14
 WM_HOTKEY = 0x0312
 WM_APP_HOOK_ON = 0x8001
@@ -201,7 +283,7 @@ DOWN_UP = {"lu": "ld", "ru": "rd", "mu": "md", "xu": "xd"}
 
 def send_mouse(flags, data=0):
     i = INPUT(type=0)
-    i.mi = MOUSEINPUT(0, 0, data & 0xFFFFFFFF, flags, 0, 0)
+    i.mi = MOUSEINPUT(0, 0, data & 0xFFFFFFFF, flags, 0, MAGIC)
     user32.SendInput(1, ctypes.byref(i), ctypes.sizeof(INPUT))
 
 
@@ -217,7 +299,7 @@ def send_mouse_at(x, y, flags=0, data=0):
     ny = round((y - vy) * 65535 / max(1, vh - 1))
     i = INPUT(type=0)
     i.mi = MOUSEINPUT(max(0, min(65535, nx)), max(0, min(65535, ny)), data & 0xFFFFFFFF,
-                      MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | flags, 0, 0)
+                      MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | flags, 0, MAGIC)
     user32.SendInput(1, ctypes.byref(i), ctypes.sizeof(INPUT))
 
 
@@ -271,28 +353,74 @@ class InputThread(threading.Thread):
             code = MSG_CODES.get(w_param)
             if code:
                 s = ctypes.cast(l_param, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
-                if s.flags & 0x01:
-                    pass                    # nagebootste invoer (van het afspelen zelf): negeren
-                elif self.mode == "watch":
-                    self._watch(code, s)
-                elif self.mode == "record":
+                if self.mode == "watch":
+                    if not s.flags & 0x01:  # nagebootste invoer (van het afspelen zelf) negeren
+                        self._watch(code, s)
+                elif self.mode == "record" and is_real(s.flags & 0x01, s.dwExtraInfo):
                     data = 0
                     if code in ("w", "hw"):
                         data = signed16(s.mouseData >> 16)
                     elif code in ("xd", "xu"):
                         data = (s.mouseData >> 16) & 0xFFFF
+                    elif code == "m":
+                        data = cursor_hidden()   # 1 = in een spel (muis verborgen): plek telt dan niet
                     self.recording.append((round(time.perf_counter() - self.t0, 4), code, s.pt.x, s.pt.y, data))
         return user32.CallNextHookEx(None, n_code, w_param, l_param)
+
+    # ---- game-stand: ruwe verschuivingen van je echte muis ----
+    def _make_raw_window(self):
+        self._wndproc = WNDPROC(lambda h, m, w, l: user32.DefWindowProcW(h, m, w, l))
+        wc = WNDCLASSW()
+        wc.lpfnWndProc = self._wndproc
+        wc.hInstance = kernel32.GetModuleHandleW(None)
+        wc.lpszClassName = "MuisRecorderRaw"
+        user32.RegisterClassW(ctypes.byref(wc))
+        self.raw_hwnd = user32.CreateWindowExW(0, "MuisRecorderRaw", None, 0, 0, 0, 0, 0,
+                                               HWND_MESSAGE, None, wc.hInstance, None)
+
+    def _raw_register(self, on):
+        if not getattr(self, "raw_hwnd", None):
+            return
+        dev = RAWINPUTDEVICE(1, 2, RIDEV_INPUTSINK if on else RIDEV_REMOVE, self.raw_hwnd if on else None)
+        user32.RegisterRawInputDevices(ctypes.byref(dev), 1, ctypes.sizeof(RAWINPUTDEVICE))
+
+    def _raw(self, l_param):
+        if self.mode != "record":
+            return
+        ri = RAWINPUT()
+        size = wintypes.UINT(ctypes.sizeof(ri))
+        if user32.GetRawInputData(l_param, RID_INPUT, ctypes.byref(ri), ctypes.byref(size),
+                                  ctypes.sizeof(RAWINPUTHEADER)) in (0, 0xFFFFFFFF):
+            return
+        if ri.header.dwType != 0:          # geen muis
+            return
+        mo = ri.mouse
+        if not is_real(not ri.header.hDevice, mo.ulExtraInformation):   # nagebootst door een ander programma
+            return
+        if mo.usFlags & 1 or (mo.lLastX == 0 and mo.lLastY == 0):  # absolute (tablet) of geen beweging
+            return
+        if not cursor_hidden():
+            return                       # gewone stand: de plek-bewegingen zijn al opgenomen
+        # Elk stukje apart bewaren (niet samenvoegen): Windows versnelt grote stukken anders dan kleine
+        self.recording.append((round(time.perf_counter() - self.t0, 4), "r", mo.lLastX, mo.lLastY, 1))
 
     def run(self):
         self.tid = kernel32.GetCurrentThreadId()
         ok1 = user32.RegisterHotKey(None, HOTKEY_REC, MOD_NOREPEAT, VK_F9)
         ok2 = user32.RegisterHotKey(None, HOTKEY_PLAY, MOD_NOREPEAT, VK_F10)
         self.hotkeys_ok = bool(ok1 and ok2)
+        try:
+            self._make_raw_window()
+        except Exception:
+            log_error("Game-stand niet beschikbaar")
+            self.raw_hwnd = None
         self.ready.set()
         msg = wintypes.MSG()
         while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-            if msg.message == WM_HOTKEY:
+            if msg.message == WM_INPUT:
+                self._raw(msg.lParam)
+                user32.DispatchMessageW(ctypes.byref(msg))   # Windows ruimt het bericht dan netjes op
+            elif msg.message == WM_HOTKEY:
                 self.out.put(("hotkey", msg.wParam))
             elif msg.message == WM_APP_HOOK_ON:
                 self.mode = "watch" if msg.wParam == 1 else "record"
@@ -303,10 +431,14 @@ class InputThread(threading.Thread):
                     self.hook = user32.SetWindowsHookExW(WH_MOUSE_LL, self._proc, kernel32.GetModuleHandleW(None), 0)
                 if not self.hook and self.mode == "record":
                     self.out.put(("error", "Kon de muis niet volgen (hook geweigerd)."))
+                if self.mode == "record":
+                    self._raw_register(True)
             elif msg.message == WM_APP_HOOK_OFF:
                 was = self.mode
                 self.mode = None
                 self.watch_cb = None
+                if was == "record":
+                    self._raw_register(False)
                 if self.hook:
                     user32.UnhookWindowsHookEx(self.hook)
                     self.hook = None
@@ -374,8 +506,9 @@ def clean_recording(events, trim_last_click):
             elif ev[1] in DOWN_UP and DOWN_UP[ev[1]] in pressed:
                 pressed.remove(DOWN_UP[ev[1]])
         up_of = {v: k for k, v in DOWN_UP.items()}
+        last = next((e for e in reversed(out) if e[1] != "r"), (0, "m", 0, 0, 0))  # laatste échte plek
         for p in pressed:
-            out.append((t_end, up_of[p], out[-1][2], out[-1][3], 0))
+            out.append((t_end, up_of[p], last[2], last[3], 0))
     return out
 
 
@@ -412,13 +545,26 @@ class Player(threading.Thread):
                 run += 1
                 self.on_progress(run)
                 start = time.perf_counter()
+                in_game = False
                 for i, (t, code, x, y, data) in enumerate(self.events):
                     if not self._wait_until(start + t / self.speed):
                         break
                     self.where = f"gebeurtenis {i + 1}/{len(self.events)} ({code} op {x},{y})"
-                    # Bewegen + eventuele klik in één echte muisactie, zodat slepen precies wordt nagedaan
-                    send_mouse_at(x, y, 0 if code == "m" else PLAY_FLAGS[code], data)
-                    if code != "m":
+                    if code == "r":
+                        # Game-stand: verschuiving afspelen (een spel leest hoe ver je beweegt, niet waar).
+                        # Alleen als de gewone bewegingen ook zeggen dat de muis verborgen was.
+                        if in_game:
+                            send_mouse_rel(x, y)
+                    elif code == "m":
+                        in_game = bool(data)
+                        if not in_game:       # in een spel slaan we de plek over: de verschuiving ('r') telt
+                            send_mouse_at(x, y)
+                    elif in_game:
+                        send_mouse(PLAY_FLAGS[code], data)          # klikken/scrollen in een spel: op de plek blijven
+                    else:
+                        # Bewegen + klik in één echte muisactie, zodat slepen precies wordt nagedaan
+                        send_mouse_at(x, y, PLAY_FLAGS[code], data)
+                    if code not in ("m", "r"):
                         if code in DOWN_UP.values():
                             self.held.add(code)
                         elif code in DOWN_UP:
@@ -637,7 +783,9 @@ class App:
         scrolls = sum(1 for e in self.events if e[1] in ("w", "hw"))
         name = f"  ·  {os.path.basename(self.file)}" if self.file else ""
         self.info.config(text=f"Duur {self.events[-1][0]:.1f} s  ·  {len(self.events)} gebeurtenissen  ·  "
-                              f"{clicks} klikken  ·  {scrolls} scrolls{name}")
+                              f"{clicks} klikken  ·  {scrolls} scrolls{name}"
+                              + ("\n🎮 Bevat game-bewegingen (worden als verschuiving afgespeeld)"
+                                 if any(e[1] == "r" for e in self.events) else ""))
 
     # ---------- acties ----------
     def toggle_record(self, from_hotkey=False):
@@ -696,7 +844,7 @@ class App:
             with open(path, "r", encoding="utf-8") as fh:
                 data = json.load(fh)
             events = [(float(t), str(c), int(x), int(y), int(d)) for t, c, x, y, d in data["events"]]
-            if any(c != "m" and c not in PLAY_FLAGS for _, c, _, _, _ in events):
+            if any(c not in ("m", "r") and c not in PLAY_FLAGS for _, c, _, _, _ in events):
                 raise ValueError("onbekende gebeurtenis")
         except Exception as e:
             messagebox.showerror("MuisRecorder", f"Kan dit bestand niet openen:\n{e}")
