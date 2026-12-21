@@ -25,7 +25,7 @@ from tkinter import filedialog, messagebox, ttk
 if sys.platform != "win32":
     sys.exit("MuisRecorder werkt alleen op Windows.")
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 # Waar nieuwe versies vandaan komen (GitHub-repository)
 UPDATE_REPO = os.environ.get("MUISRECORDER_REPO", "wander22322/MuisRecorder")
@@ -574,7 +574,36 @@ class App:
         self.root.destroy()
 
 
+def detach_from_console():
+    """Gestart met python.exe (zwart venster)? Start opnieuw met pythonw.exe, zodat het
+    sluiten van dat venster de app niet meer afsluit."""
+    if os.path.basename(sys.executable).lower() != "python.exe" or "--los" in sys.argv:
+        return False
+    alt = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    if not os.path.exists(alt):
+        return False
+    subprocess.Popen([alt, os.path.join(APP_DIR, "muisrecorder.py"), "--los"] + sys.argv[1:],
+                     cwd=APP_DIR, creationflags=0x00000008 | 0x00000200)  # DETACHED_PROCESS | NEW_PROCESS_GROUP
+    return True
+
+
+def started_from_zip():
+    temp = os.path.normcase(os.path.abspath(os.environ.get("TEMP", "")))
+    return bool(temp) and os.path.normcase(APP_DIR).startswith(temp + os.sep)
+
+
 if __name__ == "__main__":
+    if detach_from_console():
+        sys.exit(0)
+    if started_from_zip():
+        _r = tk.Tk()
+        _r.withdraw()
+        messagebox.showwarning(
+            "MuisRecorder",
+            "Je start de MuisRecorder vanuit de zip (een tijdelijke map).\n\n"
+            "Pak de zip eerst uit naar een vaste map, bijvoorbeeld Documenten, en start hem daar. "
+            "Anders gaan updates en instellingen verloren.")
+        _r.destroy()
     # Bij het opstarten eerst kijken of er een nieuwe versie is (max. een paar seconden)
     if "--geen-update" not in sys.argv and check_and_install_update():
         restart_app()
