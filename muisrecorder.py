@@ -25,7 +25,7 @@ from tkinter import filedialog, messagebox, ttk
 if sys.platform != "win32":
     sys.exit("MuisRecorder werkt alleen op Windows.")
 
-VERSION = "1.3.1"
+VERSION = "1.3.2"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 # Waar nieuwe versies vandaan komen (GitHub-repository)
 UPDATE_REPO = os.environ.get("MUISRECORDER_REPO", "wander22322/MuisRecorder")
@@ -310,8 +310,8 @@ class InputThread(threading.Thread):
                 if self.hook:
                     user32.UnhookWindowsHookEx(self.hook)
                     self.hook = None
-                if was != "watch":
-                    self.out.put(("recorded", list(self.recording)))  # altijd antwoorden, anders blijft "opnemen" hangen
+                if msg.wParam == 0:   # 0 = opname stoppen: altijd antwoorden, anders blijft "opnemen" hangen
+                    self.out.put(("recorded", list(self.recording) if was == "record" else []))
             elif msg.message == WM_APP_ESC_ON:
                 user32.RegisterHotKey(None, HOTKEY_ESC, MOD_NOREPEAT, VK_ESCAPE)
             elif msg.message == WM_APP_ESC_OFF:
@@ -327,7 +327,12 @@ class InputThread(threading.Thread):
         user32.PostThreadMessageW(self.tid, WM_APP_HOOK_ON, 1, 0)
 
     def stop_hook(self):
+        """Opname stoppen (geeft de opname terug)."""
         user32.PostThreadMessageW(self.tid, WM_APP_HOOK_OFF, 0, 0)
+
+    def stop_watch(self):
+        """Na afspelen: alleen het letten op je muis uitzetten. Raakt de opname niet aan."""
+        user32.PostThreadMessageW(self.tid, WM_APP_HOOK_OFF, 1, 0)
 
     def esc_stop(self, on):
         """Esc werkt alleen als stoptoets tijdens het afspelen (daarbuiten is Esc gewoon van jou)."""
@@ -561,7 +566,7 @@ class App:
             return
         self.player = None
         self.thread.esc_stop(False)
-        self.thread.stop_hook()
+        self.thread.stop_watch()
         self.set_state("idle")
         self.status.config(text=text)
 
@@ -589,7 +594,7 @@ class App:
                         continue                 # al eerder (geforceerd) afgehandeld
                     p, self.player = self.player, None
                     self.thread.esc_stop(False)
-                    self.thread.stop_hook()
+                    self.thread.stop_watch()
                     self.set_state("idle")
                     if p and p.stopped_by_user:
                         self.status.config(text="Gestopt omdat je de muis bewoog")
