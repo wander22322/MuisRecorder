@@ -25,7 +25,7 @@ from tkinter import filedialog, messagebox, ttk
 if sys.platform != "win32":
     sys.exit("MuisRecorder werkt alleen op Windows.")
 
-VERSION = "1.2.1"
+VERSION = "1.2.2"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 # Waar nieuwe versies vandaan komen (GitHub-repository)
 UPDATE_REPO = os.environ.get("MUISRECORDER_REPO", "wander22322/MuisRecorder")
@@ -341,6 +341,11 @@ class Player(threading.Thread):
         if self.last_pos is None:
             return False
         x, y = self._cursor()
+        if self.held:
+            # Tijdens slepen (knop ingedrukt) verschuiven programma's de muis soms zelf.
+            # Dan niet stoppen: gewoon doorgaan. Stoppen kan dan met Esc of F10.
+            self.last_pos = (x, y)
+            return False
         if abs(x - self.last_pos[0]) + abs(y - self.last_pos[1]) > 25:
             self.stopped_by_user = True
             self.stop_flag.set()
@@ -470,7 +475,8 @@ class App:
             ttk.Button(files, text=txt, command=cmd).grid(row=0, column=i, padx=(0, 6))
 
         ttk.Label(f, text="F9 = opname starten/stoppen   ·   F10 = afspelen starten/stoppen\n"
-                          "Afspelen stoppen kan ook met Esc of door zelf de muis te bewegen",
+                          "Afspelen stoppen kan ook met Esc of door zelf de muis te bewegen\n"
+                          "(tijdens slepen gaat hij gewoon door; stoppen dan met Esc of F10)",
                   foreground="#666", justify="center").grid(row=5, column=0, columnspan=2, pady=(12, 0))
         self.update_btn = ttk.Button(f, text="", command=self.restart)
         self.pending_update = None
