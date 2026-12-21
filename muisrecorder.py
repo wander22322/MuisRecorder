@@ -25,7 +25,7 @@ from tkinter import filedialog, messagebox, ttk
 if sys.platform != "win32":
     sys.exit("MuisRecorder werkt alleen op Windows.")
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 # Waar nieuwe versies vandaan komen (GitHub-repository)
 UPDATE_REPO = os.environ.get("MUISRECORDER_REPO", "wander22322/MuisRecorder")
@@ -653,7 +653,7 @@ class App:
         self.stop_via_button = False
         self.file = None
 
-        root.title(f"MuisRecorder {VERSION}")
+        root.title(f"MuisRecorder {VERSION}" + ("  (administrator)" if is_admin() else ""))
         root.resizable(False, False)
         root.protocol("WM_DELETE_WINDOW", self.close)
         style = ttk.Style()
@@ -958,6 +958,31 @@ def detach_from_console():
     return True
 
 
+def is_admin():
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def elevate_if_needed():
+    """Start opnieuw als administrator, zodat afspelen ook werkt in vensters die als
+    administrator draaien. Zegt de gebruiker nee bij de Windows-vraag, dan gewoon doorgaan."""
+    if is_admin() or "--geen-admin" in sys.argv or "--admin-gevraagd" in sys.argv:
+        return False
+    exe = sys.executable
+    if exe.lower().endswith("python.exe"):
+        alt = exe[:-10] + "pythonw.exe"
+        if os.path.exists(alt):
+            exe = alt
+    params = subprocess.list2cmdline([os.path.join(APP_DIR, "muisrecorder.py")]
+                                     + [a for a in sys.argv[1:] if a != "--los"] + ["--admin-gevraagd"])
+    shell32 = ctypes.windll.shell32
+    shell32.ShellExecuteW.restype = ctypes.c_void_p
+    r = shell32.ShellExecuteW(None, "runas", exe, params, APP_DIR, 1)
+    return (r or 0) > 32  # > 32 = gelukt; anders geweigerd of mislukt
+
+
 def started_from_zip():
     temp = os.path.normcase(os.path.abspath(os.environ.get("TEMP", "")))
     return bool(temp) and os.path.normcase(APP_DIR).startswith(temp + os.sep)
@@ -965,6 +990,8 @@ def started_from_zip():
 
 if __name__ == "__main__":
     if detach_from_console():
+        sys.exit(0)
+    if elevate_if_needed():
         sys.exit(0)
     if started_from_zip():
         _r = tk.Tk()
