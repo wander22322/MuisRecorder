@@ -25,7 +25,7 @@ from tkinter import filedialog, messagebox, ttk
 if sys.platform != "win32":
     sys.exit("MuisRecorder werkt alleen op Windows.")
 
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 # Waar nieuwe versies vandaan komen (GitHub-repository)
 UPDATE_REPO = os.environ.get("MUISRECORDER_REPO", "wander22322/MuisRecorder")
@@ -244,17 +244,24 @@ class InputThread(threading.Thread):
         self.watch_cb = None
         self._wprev = None
         self._wdist = 0
+        self._wtime = 0.0
         self._proc = HOOKPROC(self._hook_proc)   # referentie bewaren, anders ruimt Python hem op
 
     def _watch(self, code, s):
-        """Tijdens afspelen: komt er invoer van je échte muis, dan stoppen we."""
+        """Tijdens afspelen (alleen als de optie aan staat): stop bij een duidelijke beweging
+        of klik van je échte muis. Een hand die op de muis rust of een klein schokje telt niet."""
+        now = time.perf_counter()
+        if now - self.t0 < 1.5:          # net op Afspelen geklikt: even niets meetellen
+            return
         if code == "m":
             if self._wprev is not None:
+                if now - self._wtime > 0.3:  # alleen bewegingen kort na elkaar tellen op
+                    self._wdist = 0
                 self._wdist += abs(s.pt.x - self._wprev[0]) + abs(s.pt.y - self._wprev[1])
-            self._wprev = (s.pt.x, s.pt.y)
-            hit = self._wdist > 20
+            self._wprev, self._wtime = (s.pt.x, s.pt.y), now
+            hit = self._wdist > 120
         else:
-            hit = code in ("ld", "rd", "md", "xd", "w", "hw")
+            hit = code in ("ld", "rd", "md", "xd")
         if hit and self.watch_cb:
             cb, self.watch_cb = self.watch_cb, None
             cb()
@@ -498,6 +505,9 @@ class App:
         ttk.Checkbutton(opts, text="Altijd bovenop", variable=self.ontop,
                         command=lambda: root.attributes("-topmost", self.ontop.get())).grid(
             row=4, column=0, columnspan=4, sticky="w")
+        self.stop_on_move = tk.BooleanVar(value=False)
+        ttk.Checkbutton(opts, text="Stoppen als ik zelf de muis beweeg", variable=self.stop_on_move).grid(
+            row=5, column=0, columnspan=4, sticky="w")
 
         files = ttk.Frame(f)
         files.grid(row=4, column=0, columnspan=2, sticky="ew")
@@ -505,7 +515,7 @@ class App:
             ttk.Button(files, text=txt, command=cmd).grid(row=0, column=i, padx=(0, 6))
 
         ttk.Label(f, text="F9 = opname starten/stoppen   ·   F10 = afspelen starten/stoppen\n"
-                          "Afspelen stoppen kan ook met Esc of door zelf je muis te bewegen",
+                          "Afspelen stoppen kan ook met Esc",
                   foreground="#666", justify="center").grid(row=5, column=0, columnspan=2, pady=(12, 0))
         self.update_btn = ttk.Button(f, text="", command=self.restart)
         self.pending_update = None
@@ -657,7 +667,8 @@ class App:
         p = Player(self.events, speed, max(0, reps), max(0.0, pause), lambda r: self.q.put(("progress", r)), None)
         p.on_done = lambda: self.q.put(("done", p))
         self.player = p
-        self.thread.start_watch(p.user_stop)   # je echte muis gebruiken = stoppen
+        if self.stop_on_move.get():
+            self.thread.start_watch(p.user_stop)   # optie: je echte muis gebruiken = stoppen
         p.start()
 
     def save(self):
