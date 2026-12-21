@@ -25,7 +25,7 @@ from tkinter import filedialog, messagebox, ttk
 if sys.platform != "win32":
     sys.exit("MuisRecorder werkt alleen op Windows.")
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 # Waar nieuwe versies vandaan komen (GitHub-repository)
 UPDATE_REPO = os.environ.get("MUISRECORDER_REPO", "wander22322/MuisRecorder")
@@ -236,13 +236,63 @@ def is_real(injected, extra):
     return TEST_RECORD_OWN and extra == MAGIC
 
 
+FORCE_GAME = False            # schakelaar "Game-stand altijd aan"
+GAME_EXES = ("fivem", "gta5", "gtav", "playgta", "ragemp", "altv")
+user32.GetForegroundWindow.restype = wintypes.HWND
+user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+user32.GetClipCursor.argtypes = [ctypes.POINTER(wintypes.RECT)]
+kernel32.OpenProcess.restype = wintypes.HANDLE
+kernel32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+                                                ctypes.POINTER(wintypes.DWORD)]
+kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+_game_win_cache = {}
+
+
+def _foreground_is_game():
+    """Is het actieve venster een bekend spel (FiveM / GTA)? Per venster onthouden, dus snel."""
+    hwnd = user32.GetForegroundWindow()
+    if not hwnd:
+        return False
+    if hwnd in _game_win_cache:
+        return _game_win_cache[hwnd]
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    name = ""
+    h = kernel32.OpenProcess(0x1000, False, pid.value)      # PROCESS_QUERY_LIMITED_INFORMATION
+    if h:
+        buf = ctypes.create_unicode_buffer(520)
+        n = wintypes.DWORD(520)
+        if kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(n)):
+            name = os.path.basename(buf.value).lower()
+        kernel32.CloseHandle(h)
+    res = any(g in name for g in GAME_EXES)
+    if len(_game_win_cache) > 200:
+        _game_win_cache.clear()
+    _game_win_cache[hwnd] = res
+    return res
+
+
+def _cursor_trapped():
+    """Muis vastgezet in een klein gebied (spellen doen dat vaak) i.p.v. vrij over het scherm."""
+    r = wintypes.RECT()
+    if not user32.GetClipCursor(ctypes.byref(r)):
+        return False
+    vw, vh = user32.GetSystemMetrics(78), user32.GetSystemMetrics(79)
+    return (r.right - r.left) < vw * 0.5 and (r.bottom - r.top) < vh * 0.5
+
+
 def cursor_hidden():
-    """1 als de muisaanwijzer verborgen is (zoals in een 3D-spel), anders 0."""
+    """1 = game-stand (muis verborgen/vastgezet, of FiveM/GTA actief), anders 0."""
+    if FORCE_GAME:
+        return 1
     ci = CURSORINFO()
     ci.cbSize = ctypes.sizeof(CURSORINFO)
-    if not user32.GetCursorInfo(ctypes.byref(ci)):
+    if user32.GetCursorInfo(ctypes.byref(ci)) and not ((ci.flags & 1) and ci.hCursor):
+        return 1
+    try:
+        return 1 if (_cursor_trapped() or _foreground_is_game()) else 0
+    except Exception:
         return 0
-    return 0 if (ci.flags & 1) and ci.hCursor else 1
 
 
 def send_mouse_rel(dx, dy):
@@ -545,7 +595,9 @@ class Player(threading.Thread):
                 run += 1
                 self.on_progress(run)
                 start = time.perf_counter()
-                in_game = False
+                # begin in game-stand als de eerste plek-beweging in een spel was opgenomen
+                in_game = next((bool(e[4]) for e in self.events if e[1] == "m"),
+                               any(e[1] == "r" for e in self.events))
                 for i, (t, code, x, y, data) in enumerate(self.events):
                     if not self._wait_until(start + t / self.speed):
                         break
@@ -659,6 +711,14 @@ class App:
         self.stop_on_move = tk.BooleanVar(value=False)
         ttk.Checkbutton(opts, text="Stoppen als ik zelf de muis beweeg", variable=self.stop_on_move).grid(
             row=5, column=0, columnspan=4, sticky="w")
+        self.force_game = tk.BooleanVar(value=False)
+
+        def _set_game():
+            global FORCE_GAME
+            FORCE_GAME = self.force_game.get()
+        ttk.Checkbutton(opts, text="🎮 Game-stand altijd aan (FiveM/GTA gaat ook vanzelf)",
+                        variable=self.force_game, command=_set_game).grid(
+            row=6, column=0, columnspan=4, sticky="w")
 
         files = ttk.Frame(f)
         files.grid(row=4, column=0, columnspan=2, sticky="ew")
